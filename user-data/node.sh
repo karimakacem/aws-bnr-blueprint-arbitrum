@@ -334,6 +334,42 @@ echo "GOMEMLIMIT: ${GOMEMLIMIT_MIB}MiB"
 chown -R "${NITRO_UID}:${NITRO_GID}" "$DATA_DIR"
 chmod 0750 "$DATA_DIR"
 
+# --- Blob archive proxy (Nitro's secondary beacon, 127.0.0.1:3500) ---
+# Beacons prune blobs after ~18 days. A restore from an older snapshot (Nova's
+# is often months old) needs pruned blobs; Nitro asks this proxy only when its
+# primary beacon fails, and the proxy looks the blobs up by versioned hash in
+# free blob archives (Blobscan, Blockscout). Nitro verifies every blob's KZG
+# commitment against the batch, so an archive cannot feed it wrong data.
+echo "Installing blob archive proxy..."
+install -m 0755 /opt/blueprints/user-data/blob-archive-proxy.py /usr/local/bin/blob-archive-proxy.py
+cat > /etc/systemd/system/blob-archive-proxy.service <<EOF
+[Unit]
+Description=Arbitrum blob archive proxy (Nitro secondary beacon)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bcuser
+Group=bcuser
+Restart=always
+RestartSec=5
+EnvironmentFile=/etc/cdk_environment
+Environment=PARENT_CHAIN_ID=${PARENT_CHAIN_ID}
+ExecStart=/usr/bin/python3 /usr/local/bin/blob-archive-proxy.py 3500
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable blob-archive-proxy.service
+# restart, not start: a re-run must pick up a changed proxy or unit
+systemctl restart blob-archive-proxy.service
+
 # --- systemd service: name MUST be "node"; container runs the pinned image ---
 # RPC/WS bind to the EC2 internal IP (not 0.0.0.0); metrics bind to
 # 127.0.0.1. A non-sequencing full node needs no inbound P2P port: it reads
@@ -350,9 +386,9 @@ chmod 0750 "$DATA_DIR"
 cat > /etc/systemd/system/node.service <<EOF
 [Unit]
 Description=Arbitrum Nitro Node (${BC_NETWORK}, chain ${CHAIN_ID})
-After=docker.service network-online.target
+After=docker.service network-online.target blob-archive-proxy.service
 Requires=docker.service
-Wants=network-online.target
+Wants=network-online.target blob-archive-proxy.service
 
 [Service]
 Type=simple
@@ -377,6 +413,7 @@ ExecStart=/usr/bin/docker run --rm --name arbitrum-nitro --network=host \\
   ${INIT_ARG} \\
   --parent-chain.connection.url ${ARBITRUM_L1_RPC_URL} \\
   --parent-chain.blob-client.beacon-url ${ARBITRUM_L1_BEACON_URL} \\
+  --parent-chain.blob-client.secondary-beacon-url http://127.0.0.1:3500 \\
   --parent-chain.connection.retries 10 \\
   --parent-chain.connection.retry-delay 2s \\
   --parent-chain.connection.retry-errors "429|Too Many Requests|connection reset|EOF|timeout" \\

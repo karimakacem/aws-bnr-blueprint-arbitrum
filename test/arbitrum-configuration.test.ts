@@ -174,6 +174,19 @@ describe('Arbitrum Protocol Configuration', () => {
             expect(marker).toMatch(new RegExp(`^${network}_sequencer_inbox: "0x[0-9a-fA-F]{40}"$`, 'm'));
         });
 
+        it('should fall back to a loopback-only blob archive proxy for pruned blobs', () => {
+            const proxy = fs.readFileSync(path.join(BLUEPRINT, 'user-data', 'blob-archive-proxy.py'), 'utf8');
+
+            expect(nodeSh).toContain('--parent-chain.blob-client.secondary-beacon-url http://127.0.0.1:3500');
+            expect(nodeSh).toContain('Environment=PARENT_CHAIN_ID=${PARENT_CHAIN_ID}');
+            expect(nodeSh).toContain('NoNewPrivileges=yes');
+            expect(proxy).toContain('ThreadingHTTPServer(("127.0.0.1", port)');
+            expect(proxy).not.toMatch(/0\.0\.0\.0|api[_-]?key/i);
+            // Archives are free and keyless, one set per parent chain.
+            expect(proxy).toContain('"1": [');
+            expect(proxy).toContain('"11155111": [');
+        });
+
         it('should keep fixed ports instead of overrides the security group ignores', () => {
             const files = ['user-data/node.sh', 'README.md', ...fs.readdirSync(path.join(BLUEPRINT, 'samples')).map(f => `samples/${f}`)];
             files.forEach(f => {
@@ -222,7 +235,7 @@ describe('Arbitrum Protocol Configuration', () => {
 
     describe('Blueprint files', () => {
         it('should ship the required files', () => {
-            ['package.json', 'README.md', 'user-data/node.sh', 'user-data/syncchecker.sh'].forEach(f => {
+            ['package.json', 'README.md', 'user-data/node.sh', 'user-data/syncchecker.sh', 'user-data/blob-archive-proxy.py'].forEach(f => {
                 expect(fs.existsSync(path.join(BLUEPRINT, f))).toBe(true);
             });
         });

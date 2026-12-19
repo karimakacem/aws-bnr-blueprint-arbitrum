@@ -68,9 +68,12 @@ is 64 GB RAM and 8 cores (recommended: 128 GB, 16 cores).
   node is configured to tolerate their rate limits.
 - Nitro fetches batch blobs itself from
   `<beacon>/eth/v1/beacon/blobs/{slot}`, so the beacon endpoint must serve that
-  route. No blob proxy is used on any network. A beacon keeps blobs for about
-  18 days, so restore from a snapshot younger than that (the published
-  snapshots are refreshed every 1-2 weeks).
+  route. A beacon keeps blobs for about 18 days. When a restore needs older
+  blobs (Nova's published snapshot is often months old), Nitro falls back to
+  a small proxy on `127.0.0.1:3500` (`blob-archive-proxy.service`) that looks
+  each blob up by versioned hash in the free, keyless Blobscan and Blockscout
+  archives. Nitro checks every blob's KZG commitment against the batch, so an
+  archive cannot feed it wrong data.
 - The L1 execution RPC must serve `eth_getLogs` back to the snapshot's date:
   after a restore, Nitro replays the inbox from there. Before a fresh node
   restores anything, `node.sh` checks this: `eth_chainId` must match the
@@ -217,8 +220,10 @@ Primary diagnostics are in CloudWatch Logs and `journalctl`.
   interrupted. The `node` service removes the stale directory on its next
   start while no database exists; `sudo systemctl restart node`.
 - **Stuck sync / blob errors:** confirm the beacon serves
-  `/eth/v1/beacon/blobs/{slot}` and that the snapshot is younger than the
-  beacon's ~18-day blob retention.
+  `/eth/v1/beacon/blobs/{slot}`. For blobs older than the beacon's ~18-day
+  retention, check the archive fallback with
+  `sudo journalctl -u blob-archive-proxy -n 20` (each served slot logs which
+  archive answered; a 429 from one archive falls through to the other).
 - **Sync panels empty:** `user-data/syncchecker.sh` reports `c1_block_height`
   and `c1_blocks_behind` to the `CWAgent` namespace every minute. Check
   `sudo journalctl -u syncchecker -n 20`. While a snapshot restores, the
