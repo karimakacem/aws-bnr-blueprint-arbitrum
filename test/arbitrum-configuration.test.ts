@@ -183,13 +183,25 @@ describe('Arbitrum Protocol Configuration', () => {
     });
 
     describe('Sync checker', () => {
-        it('should report c1 metrics to the CWAgent namespace against the network sequencer', () => {
+        it('should report c1 metrics to the CWAgent namespace against a public tip RPC', () => {
             const src = fs.readFileSync(path.join(BLUEPRINT, 'user-data', 'syncchecker.sh'), 'utf8');
 
             expect(src).toContain('--namespace "CWAgent"');
             expect(src).toContain('put_metric c1_block_height');
             expect(src).toContain('put_metric c1_blocks_behind');
-            expect(src).toContain('cfg "${BC_NETWORK}_sequencer_url"');
+            expect(src).toContain('cfg "${BC_NETWORK}_tip_rpc_url"');
+            // Sequencer endpoints only accept transactions; eth_blockNumber fails there.
+            expect(src).not.toContain('_sequencer_url');
+        });
+
+        it('should define a non-sequencer tip RPC for every network', () => {
+            const config = fs.readFileSync(path.join(BLUEPRINT, 'configurations', CONFIG), 'utf8');
+            ['mainnet', 'nova', 'testnet'].forEach(net => {
+                const tip = config.match(new RegExp(`^${net}_tip_rpc_url:\\s*"([^"]+)"`, 'm'));
+                expect(tip).not.toBeNull();
+                expect(tip![1]).toMatch(/^https:\/\//);
+                expect(tip![1]).not.toContain('-sequencer.');
+            });
         });
     });
 

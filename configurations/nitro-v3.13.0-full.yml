@@ -35,6 +35,9 @@ mainnet_chain_id: "42161"
 mainnet_feed_url: "wss://arb1-feed.arbitrum.io/feed"
 # Non-sequencing full node forwards eth_sendRawTransaction here.
 mainnet_sequencer_url: "https://arb1-sequencer.arbitrum.io/rpc"
+# Public RPC the sync checker reads the chain tip from (the sequencer endpoint
+# only accepts transactions and rejects eth_blockNumber).
+mainnet_tip_rpc_url: "https://arb1.arbitrum.io/rpc"
 mainnet_parent_chain_id: "1"
 mainnet_sequencer_inbox: "0x1c479675ad559dc151f6ec7ed3fbf8cee79582b6"
 
@@ -44,6 +47,7 @@ mainnet_sequencer_inbox: "0x1c479675ad559dc151f6ec7ed3fbf8cee79582b6"
 nova_chain_id: "42170"
 nova_feed_url: "wss://nova-feed.arbitrum.io/feed"
 nova_sequencer_url: "https://nova.arbitrum.io/rpc"
+nova_tip_rpc_url: "https://nova.arbitrum.io/rpc"
 nova_parent_chain_id: "1"
 nova_sequencer_inbox: "0x211e1c4c7f1bf5351ac850ed10fd68cffcf6c21b"
 
@@ -51,5 +55,6 @@ nova_sequencer_inbox: "0x211e1c4c7f1bf5351ac850ed10fd68cffcf6c21b"
 testnet_chain_id: "421614"
 testnet_feed_url: "wss://sepolia-rollup.arbitrum.io/feed"
 testnet_sequencer_url: "https://sepolia-rollup-sequencer.arbitrum.io/rpc"
+testnet_tip_rpc_url: "https://sepolia-rollup.arbitrum.io/rpc"
 testnet_parent_chain_id: "11155111"
 testnet_sequencer_inbox: "0x6c97864CE4bEf387dE0b3310A44230f7E3F1be0D"

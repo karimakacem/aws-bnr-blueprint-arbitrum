@@ -39,7 +39,7 @@ cfg() {
 }
 
 case "${BC_NETWORK:-}" in
-    mainnet|nova|testnet) SEQUENCER_URL="$(cfg "${BC_NETWORK}_sequencer_url")" ;;
+    mainnet|nova|testnet) TIP_RPC_URL="$(cfg "${BC_NETWORK}_tip_rpc_url")" ;;
     *) log "Unsupported BC_NETWORK '${BC_NETWORK:-}', skipping"; exit 0 ;;
 esac
 
@@ -77,7 +77,7 @@ block_number() {
 
 # ─── Sync status ─────────────────────────────────────────────────────────────
 c1_block_height=$(block_number "http://${EC2_INTERNAL_IP}:${RPC_PORT}")
-chain_tip=$(block_number "$SEQUENCER_URL")
+chain_tip=$(block_number "$TIP_RPC_URL")
 
 c1_blocks_behind=""
 if [ "$chain_tip" -gt 0 ]; then
@@ -107,7 +107,7 @@ put_metric c1_block_height "$c1_block_height"
 if [ -n "$c1_blocks_behind" ]; then
     put_metric c1_blocks_behind "$c1_blocks_behind"
 else
-    log "Chain tip unavailable from $SEQUENCER_URL, c1_blocks_behind not reported"
+    log "Chain tip unavailable from $TIP_RPC_URL, c1_blocks_behind not reported"
 fi
 
 log "Sync check complete"
