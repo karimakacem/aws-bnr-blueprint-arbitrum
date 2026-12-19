@@ -1,18 +1,23 @@
 #!/bin/bash
-# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# Copyright 2026 Karim Akacem
 # SPDX-License-Identifier: Apache-2.0
 
 # Arbitrum node initialization (Arbitrum Nitro, single Docker container).
 #
 # Protocol-level setup only — no client version/flags live here. The Nitro
-# image tag and the per-network chain id / feed / sequencer URLs come from the
-# configuration marker (/opt/blueprints/configurations/$CLIENT_CONFIG), read
-# below as the single source of truth. node.sh branches on BC_NETWORK:
+# image tag and the per-network chain id / feed / sequencer / parent-chain
+# values come from the configuration marker
+# (/opt/blueprints/configurations/$CLIENT_CONFIG), read below as the single
+# source of truth. node.sh branches on BC_NETWORK:
 #   mainnet : Arbitrum One     chainId 42161,  L1 = Ethereum mainnet
 #   nova    : Arbitrum Nova    chainId 42170,  L1 = Ethereum mainnet (AnyTrust)
 #   testnet : Arbitrum Sepolia chainId 421614, L1 = Ethereum Sepolia
 # All three chains are built into Nitro, so --chain.id loads their chain
 # config; no chain-info or genesis file is downloaded.
+#
+# Host layout: /data/nitro holds the chain data only, mounted at /data in the
+# container and owned by the image's non-root user (mode 750). Nitro's
+# database is /data/nitro/nitro.
 
 set -euo pipefail
 
@@ -44,10 +49,16 @@ case "$BC_NETWORK" in
     *) echo "ERROR: unsupported BC_NETWORK '$BC_NETWORK' (expected 'mainnet', 'nova' or 'testnet')" >&2; exit 1 ;;
 esac
 
-# Ports (framework-provided with blueprint defaults)
-RPC_PORT="${ARBITRUM_RPC_PORT:-8547}"
-WS_PORT="${ARBITRUM_WS_PORT:-8548}"
-METRICS_PORT="${ARBITRUM_METRICS_PORT:-6070}"
+# Ports are fixed: the security group and the HA health check take them from
+# package.json, so they are not configurable here.
+RPC_PORT=8547
+WS_PORT=8548
+METRICS_PORT=6070
+
+DATA_DIR=/data/nitro
+# Nitro's database lives in <persistent.chain>/nitro, i.e. /data/nitro/nitro
+# on the host (the container mounts /data/nitro at /data).
+NITRO_INSTANCE_DIR="$DATA_DIR/nitro"
 
 # --- Get EC2 internal IP (RPC/WS bind here, never 0.0.0.0) ---
 TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
@@ -84,11 +95,20 @@ fi
 CHAIN_ID="$(cfg "${BC_NETWORK}_chain_id")"
 FEED_URL="$(cfg "${BC_NETWORK}_feed_url")"
 SEQUENCER_URL="$(cfg "${BC_NETWORK}_sequencer_url")"
-if [ -z "$CHAIN_ID" ] || [ -z "$FEED_URL" ] || [ -z "$SEQUENCER_URL" ]; then
-    echo "ERROR: configuration marker is missing ${BC_NETWORK}_chain_id / _feed_url / _sequencer_url" >&2
+PARENT_CHAIN_ID="$(cfg "${BC_NETWORK}_parent_chain_id")"
+SEQUENCER_INBOX="$(cfg "${BC_NETWORK}_sequencer_inbox")"
+if [ -z "$CHAIN_ID" ] || [ -z "$FEED_URL" ] || [ -z "$SEQUENCER_URL" ] || [ -z "$PARENT_CHAIN_ID" ] || [ -z "$SEQUENCER_INBOX" ]; then
+    echo "ERROR: configuration marker is missing a ${BC_NETWORK}_* value (chain_id, feed_url, sequencer_url, parent_chain_id, sequencer_inbox)" >&2
     exit 1
 fi
 echo "Chain ID: $CHAIN_ID"
+
+# Snapshot directory names on snapshot.arbitrum.foundation
+case "$BC_NETWORK" in
+    mainnet) SNAPSHOT_CHAIN=arb1 ;;
+    nova) SNAPSHOT_CHAIN=nova ;;
+    testnet) SNAPSHOT_CHAIN=sepolia-rollup ;;
+esac
 
 # --- Install Docker if not present (host is Ubuntu 24.04) ---
 # Idempotent: skips the apt repo setup when docker is already on PATH, so a
@@ -125,14 +145,38 @@ DOCKER_EOF
 systemctl enable docker
 systemctl restart docker
 
-# bcuser owns the data and runs the service
+# bcuser starts the container through systemd. Docker group membership is
+# root-equivalent on this host; the node process itself runs as the image's
+# own non-root user (see below).
 usermod -aG docker bcuser
-mkdir -p /data/nitro
-chown -R bcuser:bcuser /data /home/bcuser
+chown bcuser:bcuser /data
+chown -R bcuser:bcuser /home/bcuser
+mkdir -p "$DATA_DIR"
 
-# Nitro's database lives in <persistent.chain>/nitro, i.e. /data/nitro/nitro
-# on the host (the container mounts /data/nitro at /data).
-NITRO_INSTANCE_DIR="/data/nitro/nitro"
+# --- Pull the pinned image (with retries) ---
+# Pulled before the data directory is set up: its ownership comes from the
+# user the image runs as.
+echo "Pulling ${NITRO_IMAGE} ..."
+pulled=""
+for attempt in 1 2 3 4 5; do
+    if docker pull "${NITRO_IMAGE}"; then
+        pulled=1
+        break
+    fi
+    echo "Pull attempt ${attempt} failed; retrying in 15s..."
+    sleep 15
+done
+if [ -z "$pulled" ]; then
+    echo "ERROR: could not pull ${NITRO_IMAGE}" >&2
+    exit 1
+fi
+NITRO_UID="$(docker run --rm --entrypoint id "${NITRO_IMAGE}" -u)"
+NITRO_GID="$(docker run --rm --entrypoint id "${NITRO_IMAGE}" -g)"
+if ! [[ "$NITRO_UID" =~ ^[0-9]+$ ]] || [ "$NITRO_UID" -eq 0 ]; then
+    echo "ERROR: ${NITRO_IMAGE} must run as a non-root user (got uid '${NITRO_UID}')" >&2
+    exit 1
+fi
+echo "Nitro image runs as uid ${NITRO_UID}, gid ${NITRO_GID}"
 
 # --- Database snapshot ------------------------------------------------------
 # Arbitrum One cannot sync from genesis (its pre-Nitro Classic history is not
@@ -147,7 +191,7 @@ NITRO_INSTANCE_DIR="/data/nitro/nitro"
 # 2. ARBITRUM_SNAPSHOT_URL: pin a specific pruned snapshot from
 #    https://snapshot-explorer.arbitrum.io/. Use the snapshot DIRECTORY URL
 #    with a trailing slash, e.g.
-#      https://snapshot.arbitrum.foundation/arb1/2026-10-05-e53f3033/
+#      https://snapshot.arbitrum.foundation/arb1/2026-12-11-4db3352a/
 #    Pointing --init.url at a single pruned.tar.partNNNN file is a trap: each
 #    part has its own .sha256, so Nitro accepts it as a complete archive and
 #    fails extracting it with "unexpected EOF". A part-file URL is therefore
@@ -174,12 +218,110 @@ if [ -n "$SNAPSHOT_URL" ]; then
             ;;
     esac
     echo "Snapshot: pinned ${SNAPSHOT_URL}"
+    SNAPSHOT_DIR_NAME="$SNAPSHOT_URL"
     # systemd treats '%' as a specifier in unit files; escape any URL-encoded
     # characters ('%' -> '%%').
     INIT_ARG="--init.url=$(printf '%s' "$SNAPSHOT_URL" | sed 's/%/%%/g')"
 else
     echo "Snapshot: latest pruned snapshot via --init.latest"
+    SNAPSHOT_DIR_NAME="$(curl -fsS --retry 3 --max-time 20 "https://snapshot.arbitrum.foundation/${SNAPSHOT_CHAIN}/latest-pruned.txt" || echo "")"
     INIT_ARG="--init.latest=pruned"
+fi
+
+# --- L1 RPC preflight (fail fast, before a restore that can take many hours) ---
+# 1. The endpoint must be on this network's parent chain (Ethereum mainnet for
+#    One and Nova, Sepolia for Arbitrum Sepolia).
+# 2. On a fresh node, it must serve eth_getLogs back to the snapshot's date:
+#    after a restore Nitro replays the inbox from there, and pruned endpoints
+#    refuse that ("Archive requests require a personal token", "pruned history
+#    unavailable"). The probe reads the rollup's Sequencer Inbox logs over a
+#    short range at that age (the date is read from the snapshot directory
+#    name, YYYY-MM-DD-id; 30 days if it cannot be read). An error fails setup;
+#    an empty result passes with a warning, since it can't prove the history
+#    either way.
+SNAPSHOT_DATE="$(printf '%s' "$SNAPSHOT_DIR_NAME" | grep -oE '20[0-9]{2}-[01][0-9]-[0-3][0-9]' | head -n1 || true)"
+HISTORY_DAYS=30
+if [ -n "$SNAPSHOT_DATE" ]; then
+    snap_epoch="$(date -u -d "$SNAPSHOT_DATE" +%s 2>/dev/null || echo "")"
+    if [ -n "$snap_epoch" ]; then
+        # One extra day of margin for the time between the snapshot's block and its label.
+        HISTORY_DAYS=$(( ( $(date -u +%s) - snap_epoch ) / 86400 + 1 ))
+        echo "Snapshot date: $SNAPSHOT_DATE ($HISTORY_DAYS days of L1 history needed)"
+    fi
+fi
+l1_preflight() {
+    local check_history=$1
+    L1_URL="$ARBITRUM_L1_RPC_URL" WANT_CHAIN="$PARENT_CHAIN_ID" INBOX="$SEQUENCER_INBOX" \
+    CHECK_HISTORY="$check_history" HISTORY_DAYS="$HISTORY_DAYS" python3 - <<'PREFLIGHT_EOF'
+import json, os, sys, time
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+url = os.environ["L1_URL"]
+want_chain = int(os.environ["WANT_CHAIN"])
+inbox = os.environ["INBOX"]
+
+def rpc(method, params):
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    last = None
+    for attempt in range(5):
+        try:
+            req = Request(url, data=body, headers={"Content-Type": "application/json", "User-Agent": "arbitrum-node-preflight/1.0"})
+            with urlopen(req, timeout=20) as r:
+                reply = json.loads(r.read())
+        except HTTPError as e:
+            with e:
+                detail = e.read(300).decode("utf-8", "replace").strip()
+            last = f"HTTP {e.code} {detail}".strip()
+            if e.code != 429 and e.code < 500:
+                return None, last
+            # 429 and 5xx are retried: free endpoints rate-limit.
+            time.sleep(2 ** attempt)
+            continue
+        except Exception as e:
+            last = str(e)
+            time.sleep(2 ** attempt)
+            continue
+        if "error" in reply:
+            return None, reply["error"].get("message", str(reply["error"]))
+        return reply.get("result"), None
+    return None, f"no answer after retries: {last}"
+
+def fail(msg):
+    print(f"ERROR: L1 preflight: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+chain, err = rpc("eth_chainId", [])
+if err:
+    fail(f"eth_chainId failed on ARBITRUM_L1_RPC_URL: {err}")
+if int(chain, 16) != want_chain:
+    fail(f"ARBITRUM_L1_RPC_URL is on chain {int(chain, 16)}, but this network's parent chain is {want_chain}")
+print(f"L1 preflight: ARBITRUM_L1_RPC_URL is on parent chain {want_chain}")
+
+if os.environ["CHECK_HISTORY"] != "true":
+    sys.exit(0)
+
+days = int(os.environ["HISTORY_DAYS"])
+head, err = rpc("eth_blockNumber", [])
+if err:
+    fail(f"eth_blockNumber failed: {err}")
+start = max(int(head, 16) - days * 7200, 0)
+logs, err = rpc("eth_getLogs", [{"address": inbox, "fromBlock": hex(start), "toBlock": hex(start + 499)}])
+if err:
+    fail(f"ARBITRUM_L1_RPC_URL refused eth_getLogs for L1 blocks {start}-{start + 499} "
+         f"(about {days} days back, the snapshot's age): {err}. Nitro needs this history to "
+         "catch up after a snapshot restore; use an endpoint that serves older logs (see the README).")
+if logs:
+    print(f"L1 preflight: historical eth_getLogs OK ({len(logs)} Sequencer Inbox logs at L1 block {start}, {days} days back)")
+else:
+    print(f"WARNING: L1 preflight: no Sequencer Inbox logs in L1 blocks {start}-{start + 499}; "
+          "history availability not proven", file=sys.stderr)
+PREFLIGHT_EOF
+}
+if [ -z "$(find "$DATA_DIR" -maxdepth 3 -type d -name l2chaindata 2>/dev/null)" ]; then
+    l1_preflight true
+else
+    l1_preflight false
 fi
 
 # Go runtime soft memory limit (Arbitrum docs: node tuning), 75% of RAM.
@@ -187,7 +329,10 @@ MEM_TOTAL_KB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
 GOMEMLIMIT_MIB=$(( MEM_TOTAL_KB * 3 / 4 / 1024 ))
 echo "GOMEMLIMIT: ${GOMEMLIMIT_MIB}MiB"
 
-chown -R bcuser:bcuser /data
+# --- Data directory ownership ---
+# Only the image's user can read or write the chain data.
+chown -R "${NITRO_UID}:${NITRO_GID}" "$DATA_DIR"
+chmod 0750 "$DATA_DIR"
 
 # --- systemd service: name MUST be "node"; container runs the pinned image ---
 # RPC/WS bind to the EC2 internal IP (not 0.0.0.0); metrics bind to
@@ -198,6 +343,10 @@ chown -R bcuser:bcuser /data
 # Nitro leaves <instance>/tmp behind and then refuses to start with "tmp
 # directory for downloading init file already exists". Clear it only while no
 # database exists yet.
+#
+# Shutdown: Nitro flushes its state on SIGTERM; a kill mid-write makes it
+# rewind to the last persisted state (hundreds of thousands of blocks), so
+# docker and systemd give it 5 minutes.
 cat > /etc/systemd/system/node.service <<EOF
 [Unit]
 Description=Arbitrum Nitro Node (${BC_NETWORK}, chain ${CHAIN_ID})
@@ -217,8 +366,10 @@ EnvironmentFile=/etc/cdk_environment
 ExecStartPre=-/usr/bin/docker rm -f arbitrum-nitro
 ExecStartPre=+/bin/sh -c 'if [ -d ${NITRO_INSTANCE_DIR}/tmp ] && [ ! -d ${NITRO_INSTANCE_DIR}/l2chaindata ]; then echo "Removing stale snapshot download dir ${NITRO_INSTANCE_DIR}/tmp"; find ${NITRO_INSTANCE_DIR}/tmp -delete; fi'
 ExecStart=/usr/bin/docker run --rm --name arbitrum-nitro --network=host \\
+  --stop-timeout 300 \\
+  --security-opt no-new-privileges:true \\
   -e GOMEMLIMIT=${GOMEMLIMIT_MIB}MiB \\
-  -v /data/nitro:/data \\
+  -v ${DATA_DIR}:/data \\
   ${NITRO_IMAGE} \\
   --persistent.chain=/data \\
   --persistent.global-config=/data \\
@@ -250,32 +401,27 @@ ExecStart=/usr/bin/docker run --rm --name arbitrum-nitro --network=host \\
   --metrics-server.addr 127.0.0.1 \\
   --metrics-server.port ${METRICS_PORT} \\
   --log-level info
-# Graceful shutdown lets Nitro flush its cached state to disk.
-ExecStop=/usr/bin/docker stop --time=300 arbitrum-nitro
+ExecStop=/usr/bin/docker stop --time 300 arbitrum-nitro
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
-# The container writes chain data under /data (mounted from the host's
-# /data/nitro). The nitro image runs as a non-root uid (1000); make it writable.
-chmod -R 777 /data/nitro
-
-# Pre-pull the pinned image (with retries) so the service starts promptly
-# instead of crash-looping while a cold pull is in flight.
-echo "Pulling ${NITRO_IMAGE} ..."
-for attempt in 1 2 3 4 5; do
-    if docker pull "${NITRO_IMAGE}"; then
-        echo "Image pulled"
-        break
-    fi
-    echo "Pull attempt ${attempt} failed; retrying in 15s..."
-    sleep 15
-done
+# Ubuntu's needrestart restarts every service that uses an upgraded library
+# after unattended-upgrades (libc6, dbus...), which restarts the node and costs
+# a catch-up. Leave node.service to the operator; the container runs its own
+# libraries, so a host library upgrade doesn't affect it.
+if [ -d /etc/needrestart ]; then
+    mkdir -p /etc/needrestart/conf.d
+    cat > /etc/needrestart/conf.d/50-arbitrum-node.conf <<'NEEDRESTART_EOF'
+# Written by the Arbitrum blueprint (user-data/node.sh).
+$nrconf{override_rc}{qr(^node\.service$)} = 0;
+NEEDRESTART_EOF
+fi
 
 systemctl daemon-reload
 systemctl enable node.service
-systemctl start node.service
+systemctl restart node.service
 
 echo "Arbitrum node service started"
 

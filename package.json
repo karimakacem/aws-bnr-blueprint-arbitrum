@@ -1,6 +1,6 @@
 {
   "name": "aws-bnr-blueprint-arbitrum",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Arbitrum node runner — Arbitrum One (chainId 42161), Arbitrum Nova (42170) and Arbitrum Sepolia (421614) full nodes running the offchainlabs/nitro-node client via Docker",
   "license": "Apache-2.0",
   "repository": {
@@ -25,11 +25,11 @@
       "single-node",
       "ha-nodes"
     ],
-    "defaultConfiguration": "nitro-v3.12.1-full.yml",
+    "defaultConfiguration": "nitro-v3.13.0-full.yml",
     "availableConfigurations": [
       {
-        "name": "nitro-v3.12.1-full.yml",
-        "version": "v3.12.1-70fa99a"
+        "name": "nitro-v3.13.0-full.yml",
+        "version": "v3.13.0-b72783f"
       }
     ],
     "BC_NETWORKS": [
@@ -70,7 +70,7 @@
       "defaultDataVolumes": [
         {
           "name": "data",
-          "sizeGiB": 5500,
+          "sizeGiB": 6500,
           "type": "gp3",
           "iops": 16000,
           "throughput": 1000,

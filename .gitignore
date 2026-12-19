@@ -1,6 +1,8 @@
-node_modules/
-cdk.out/
-.env
-cdk.context.json
 *.log
+*.pyc
 .DS_Store
+.env
+__pycache__/
+cdk.context.json
+cdk.out/
+node_modules/
