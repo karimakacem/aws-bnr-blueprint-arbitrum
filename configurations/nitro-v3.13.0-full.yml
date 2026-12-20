@@ -1,4 +1,4 @@
-# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# Copyright 2026 Karim Akacem
 # SPDX-License-Identifier: Apache-2.0
 
 # Arbitrum — Arbitrum Nitro Full Node (One / Nova / Sepolia)
@@ -7,24 +7,24 @@
 # This file is a CONFIGURATION MARKER: it pins the Nitro image and the
 # per-network chain id / feed / sequencer values that node.sh consumes as the
 # single source of truth. node.sh reads these keys with grep/sed and branches
-# on BC_NETWORK (mainnet | nova | testnet) — see
-# blueprints/arbitrum/user-data/node.sh.
+# on BC_NETWORK (mainnet | nova | testnet) — see user-data/node.sh.
 #
 # Arbitrum One, Nova and Sepolia are built into Nitro (cmd/chaininfo), so
 # --chain.id is enough to load the chain config, rollup addresses, secondary
 # feeds and (Nova) the AnyTrust DAS list. No chain-info or genesis download is
-# needed. The feed and sequencer values below match Nitro's built-in chain
-# info; they are passed explicitly so the node's upstreams are visible here.
+# needed. The feed, sequencer, parent chain and Sequencer Inbox values below
+# match Nitro's built-in chain info; they are set here so the node's upstreams
+# are visible and so node.sh can check the L1 endpoint before a restore.
 #
 # SECURITY: nitro_image MUST be a specific immutable tag (never "latest"),
-# because node.sh pulls and runs it as a service at boot. Bump via the
-# @version-update workflow.
+# because node.sh pulls and runs it as a service at boot. Bump it with
+# scripts/bump.sh.
 #
 # Recommended version: https://docs.arbitrum.io/run-a-node/start-here#recommended-nitro-version
-# Release notes:       https://github.com/OffchainLabs/nitro/releases/tag/v3.12.1
+# Release notes:       https://github.com/OffchainLabs/nitro/releases/tag/v3.13.0
 # Image tags:          https://hub.docker.com/r/offchainlabs/nitro-node/tags
 
-nitro_image: "offchainlabs/nitro-node:v3.12.1-70fa99a"
+nitro_image: "offchainlabs/nitro-node:v3.13.0-b72783f"
 
 # RPC/WS API namespaces exposed by the node
 http_api: "net,web3,eth,arb"
@@ -35,6 +35,11 @@ mainnet_chain_id: "42161"
 mainnet_feed_url: "wss://arb1-feed.arbitrum.io/feed"
 # Non-sequencing full node forwards eth_sendRawTransaction here.
 mainnet_sequencer_url: "https://arb1-sequencer.arbitrum.io/rpc"
+# Public RPC the sync checker reads the chain tip from (the sequencer endpoint
+# only accepts transactions and rejects eth_blockNumber).
+mainnet_tip_rpc_url: "https://arb1.arbitrum.io/rpc"
+mainnet_parent_chain_id: "1"
+mainnet_sequencer_inbox: "0x1c479675ad559dc151f6ec7ed3fbf8cee79582b6"
 
 # --- Arbitrum Nova (BC_NETWORK=nova, chainId 42170, parent = Ethereum mainnet) ---
 # AnyTrust chain: Nitro enables the DAS REST aggregator from its built-in
@@ -42,8 +47,14 @@ mainnet_sequencer_url: "https://arb1-sequencer.arbitrum.io/rpc"
 nova_chain_id: "42170"
 nova_feed_url: "wss://nova-feed.arbitrum.io/feed"
 nova_sequencer_url: "https://nova.arbitrum.io/rpc"
+nova_tip_rpc_url: "https://nova.arbitrum.io/rpc"
+nova_parent_chain_id: "1"
+nova_sequencer_inbox: "0x211e1c4c7f1bf5351ac850ed10fd68cffcf6c21b"
 
 # --- Arbitrum Sepolia (BC_NETWORK=testnet, chainId 421614, parent = Ethereum Sepolia) ---
 testnet_chain_id: "421614"
 testnet_feed_url: "wss://sepolia-rollup.arbitrum.io/feed"
 testnet_sequencer_url: "https://sepolia-rollup-sequencer.arbitrum.io/rpc"
+testnet_tip_rpc_url: "https://sepolia-rollup.arbitrum.io/rpc"
+testnet_parent_chain_id: "11155111"
+testnet_sequencer_inbox: "0x6c97864CE4bEf387dE0b3310A44230f7E3F1be0D"

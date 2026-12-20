@@ -1,4 +1,4 @@
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+// Copyright 2026 Karim Akacem
 // SPDX-License-Identifier: Apache-2.0
 //
 // Runs inside an aws-blockchain-node-runners checkout with this blueprint
@@ -10,13 +10,13 @@ import { ConfigurationLoader } from '../../lib/core/configuration-loader';
 import { DeploymentMode } from '../../lib/interfaces/enums';
 
 const BLUEPRINT = path.join(process.cwd(), 'node_modules', 'aws-bnr-blueprint-arbitrum');
-const CONFIG = 'nitro-v3.12.1-full.yml';
+const CONFIG = 'nitro-v3.13.0-full.yml';
 // minDataGiB: a snapshot restore holds the downloaded archive and the extracted
 // database at once (~2x the pruned snapshot), so each network's volume must
 // cover that peak.
 const SAMPLES: Array<{ file: string; network: string; mode: DeploymentMode; minDataGiB: number; l1: 'mainnet' | 'sepolia' }> = [
-    { file: '.env-mainnet-nitro-full', network: 'mainnet', mode: DeploymentMode.SINGLE_NODE, minDataGiB: 5000, l1: 'mainnet' },
-    { file: '.env-mainnet-nitro-full-ha', network: 'mainnet', mode: DeploymentMode.HA_NODES, minDataGiB: 5000, l1: 'mainnet' },
+    { file: '.env-mainnet-nitro-full', network: 'mainnet', mode: DeploymentMode.SINGLE_NODE, minDataGiB: 5400, l1: 'mainnet' },
+    { file: '.env-mainnet-nitro-full-ha', network: 'mainnet', mode: DeploymentMode.HA_NODES, minDataGiB: 5400, l1: 'mainnet' },
     // Nova settles to Ethereum mainnet too.
     { file: '.env-nova-nitro-full', network: 'nova', mode: DeploymentMode.SINGLE_NODE, minDataGiB: 1200, l1: 'mainnet' },
     { file: '.env-testnet-nitro-full', network: 'testnet', mode: DeploymentMode.SINGLE_NODE, minDataGiB: 4000, l1: 'sepolia' },
@@ -136,9 +136,106 @@ describe('Arbitrum Protocol Configuration', () => {
         });
     });
 
+    describe('Hardening', () => {
+        const nodeSh = fs.readFileSync(path.join(BLUEPRINT, 'user-data', 'node.sh'), 'utf8');
+
+        it('should not make anything world-writable', () => {
+            expect(nodeSh).not.toMatch(/chmod\s+(-R\s+)?[0-7]?[0-7][0-7][2367]\b/);
+            expect(nodeSh).not.toMatch(/chmod\s+(-R\s+)?\S*o\+w/);
+        });
+
+        it('should give the data directory to the image user and run the container without new privileges', () => {
+            expect(nodeSh).toContain('--entrypoint id "${NITRO_IMAGE}" -u');
+            expect(nodeSh).toContain('chown -R "${NITRO_UID}:${NITRO_GID}" "$DATA_DIR"');
+            expect(nodeSh).toContain('chmod 0750 "$DATA_DIR"');
+            expect(nodeSh).toContain('--security-opt no-new-privileges:true');
+        });
+
+        it('should give Nitro time to shut down cleanly and keep needrestart away from it', () => {
+            expect(nodeSh).toContain('--stop-timeout 300');
+            expect(nodeSh).toContain('ExecStop=/usr/bin/docker stop --time 300 arbitrum-nitro');
+            expect(Number(nodeSh.match(/^TimeoutStopSec=(\d+)$/m)![1])).toBeGreaterThan(300);
+            expect(nodeSh).toContain('$nrconf{override_rc}{qr(^node\\.service$)} = 0;');
+        });
+
+        it('should check the L1 RPC chain and history before the snapshot restore', () => {
+            const preflight = nodeSh.indexOf('l1_preflight true');
+
+            expect(preflight).toBeGreaterThan(0);
+            expect(preflight).toBeLessThan(nodeSh.indexOf('cat > /etc/systemd/system/node.service'));
+            expect(nodeSh).toContain('"eth_getLogs", [{"address": inbox');
+        });
+
+        it.each(['mainnet', 'nova', 'testnet'])('should pin the parent chain and Sequencer Inbox for %s', network => {
+            const marker = fs.readFileSync(path.join(BLUEPRINT, 'configurations', CONFIG), 'utf8');
+            const parent = { mainnet: '1', nova: '1', testnet: '11155111' }[network];
+
+            expect(marker).toMatch(new RegExp(`^${network}_parent_chain_id: "${parent}"$`, 'm'));
+            expect(marker).toMatch(new RegExp(`^${network}_sequencer_inbox: "0x[0-9a-fA-F]{40}"$`, 'm'));
+        });
+
+        it('should fall back to a loopback-only blob archive proxy for pruned blobs', () => {
+            const proxy = fs.readFileSync(path.join(BLUEPRINT, 'user-data', 'blob-archive-proxy.py'), 'utf8');
+
+            expect(nodeSh).toContain('--parent-chain.blob-client.secondary-beacon-url http://127.0.0.1:3500');
+            expect(nodeSh).toContain('Environment=PARENT_CHAIN_ID=${PARENT_CHAIN_ID}');
+            expect(nodeSh).toContain('NoNewPrivileges=yes');
+            expect(proxy).toContain('ThreadingHTTPServer(("127.0.0.1", port)');
+            expect(proxy).not.toMatch(/0\.0\.0\.0|api[_-]?key/i);
+            // Archives are free and keyless, one set per parent chain.
+            expect(proxy).toContain('"1": [');
+            expect(proxy).toContain('"11155111": [');
+        });
+
+        it('should keep fixed ports instead of overrides the security group ignores', () => {
+            const files = ['user-data/node.sh', 'README.md', ...fs.readdirSync(path.join(BLUEPRINT, 'samples')).map(f => `samples/${f}`)];
+            files.forEach(f => {
+                expect(fs.readFileSync(path.join(BLUEPRINT, f), 'utf8')).not.toMatch(/ARBITRUM_(RPC|WS|METRICS)_PORT/);
+            });
+        });
+    });
+
+    describe('Sync checker', () => {
+        it('should report c1 metrics to the CWAgent namespace against a public tip RPC', () => {
+            const src = fs.readFileSync(path.join(BLUEPRINT, 'user-data', 'syncchecker.sh'), 'utf8');
+
+            expect(src).toContain('--namespace "CWAgent"');
+            expect(src).toContain('put_metric c1_block_height');
+            expect(src).toContain('put_metric c1_blocks_behind');
+            expect(src).toContain('cfg "${BC_NETWORK}_tip_rpc_url"');
+            // Sequencer endpoints only accept transactions; eth_blockNumber fails there.
+            expect(src).not.toContain('_sequencer_url');
+        });
+
+        it('should define a non-sequencer tip RPC for every network', () => {
+            const config = fs.readFileSync(path.join(BLUEPRINT, 'configurations', CONFIG), 'utf8');
+            ['mainnet', 'nova', 'testnet'].forEach(net => {
+                const tip = config.match(new RegExp(`^${net}_tip_rpc_url:\\s*"([^"]+)"`, 'm'));
+                expect(tip).not.toBeNull();
+                expect(tip![1]).toMatch(/^https:\/\//);
+                expect(tip![1]).not.toContain('-sequencer.');
+            });
+        });
+    });
+
+    describe('Authorship', () => {
+        it('should not carry an Amazon copyright header in any shipped or test file', () => {
+            const walk = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: true }).flatMap(e =>
+                e.isDirectory() ? walk(path.join(dir, e.name)) : [path.join(dir, e.name)]);
+            const files = ['configurations', 'samples', 'user-data'].flatMap(d => walk(path.join(BLUEPRINT, d)));
+
+            files.push(__filename);
+            // Built at runtime so this file does not match its own pattern.
+            const amazonHeader = new RegExp(['Copyright', 'Amazon'].join(' '));
+            files.forEach(f => {
+                expect(fs.readFileSync(f, 'utf8')).not.toMatch(amazonHeader);
+            });
+        });
+    });
+
     describe('Blueprint files', () => {
         it('should ship the required files', () => {
-            ['package.json', 'README.md', 'user-data/node.sh'].forEach(f => {
+            ['package.json', 'README.md', 'user-data/node.sh', 'user-data/syncchecker.sh', 'user-data/blob-archive-proxy.py'].forEach(f => {
                 expect(fs.existsSync(path.join(BLUEPRINT, f))).toBe(true);
             });
         });
